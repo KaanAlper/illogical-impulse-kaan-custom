@@ -250,6 +250,34 @@ if feats_env == "all" or "bar-compact" in feats_env.split(","):
     old_date = "showDate: (Config.options.bar.verbose && root.useShortenedForm < 2)"
     new_clock_weather = """showDate: (Config.options.bar.verbose && root.useShortenedForm < 2 && ((root.width / 2 - middleCenterGroup.width / 2 - 12 - rightSectionRowLayout.implicitWidth) >= 210))
                     Layout.alignment: Qt.AlignVCenter
+                    Layout.fillWidth: !Config.options.bar.weather.enable
+                }
+
+                StyledText {
+                    visible: Config.options.bar.weather.enable
+                    Layout.alignment: Qt.AlignVCenter
+                    font.pixelSize: Appearance.font.pixelSize.small
+                    color: Appearance.colors.colOnLayer1
+                    text: "•"
+                }
+
+                Loader {
+                    active: Config.options.bar.weather.enable
+                    visible: active
+                    Layout.alignment: Qt.AlignVCenter
+                    sourceComponent: WeatherBar {}
+                }
+
+                Item {
+                    visible: Config.options.bar.weather.enable
+                    Layout.fillWidth: true"""
+    old_clock_block = """showDate: (Config.options.bar.verbose && root.useShortenedForm < 2)
+                    Layout.alignment: Qt.AlignVCenter
+                    Layout.fillWidth: true"""
+    prev_clock_blocks = [
+        old_clock_block,
+        """showDate: (Config.options.bar.verbose && root.useShortenedForm < 2 && ((root.width / 2 - middleCenterGroup.width / 2 - 12 - rightSectionRowLayout.implicitWidth) >= 210))
+                    Layout.alignment: Qt.AlignVCenter
                     Layout.fillWidth: false
                 }
 
@@ -269,12 +297,7 @@ if feats_env == "all" or "bar-compact" in feats_env.split(","):
                 }
 
                 Item {
-                    Layout.fillWidth: true"""
-    old_clock_block = """showDate: (Config.options.bar.verbose && root.useShortenedForm < 2)
-                    Layout.alignment: Qt.AlignVCenter
-                    Layout.fillWidth: true"""
-    prev_clock_blocks = [
-        old_clock_block,
+                    Layout.fillWidth: true""",
         """showDate: (Config.options.bar.verbose && root.useShortenedForm === 0)
                     Layout.alignment: Qt.AlignVCenter
                     Layout.fillWidth: true""",
