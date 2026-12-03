@@ -32,6 +32,18 @@ Flow {
         return best;
     }
 
+    function syncXwaylandPrimary(monName) {
+        if (monName && monName.length > 0) {
+            Quickshell.execDetached([
+                "bash", "-c",
+                "command -v xrandr >/dev/null 2>&1 && xrandr --output \"$1\" --primary",
+                "_", monName
+            ]);
+        }
+    }
+
+    onMainMonitorNameChanged: syncXwaylandPrimary(mainMonitorName)
+
     readonly property var orderedScreens: {
         const screens = Array.from(Quickshell.screens);
         const order = Config.options.background.monitorOrder ?? [];

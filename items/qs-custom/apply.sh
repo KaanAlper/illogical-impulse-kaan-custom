@@ -54,6 +54,27 @@ if has_feat "bar-widgets" || has_feat "app-volume-mixer"; then
     chmod +x "$II/scripts/pw-app-ancestry.py"
     cp "$CUSTOM_DIR/AppVolumeMixer.qml" "$BAR/AppVolumeMixer.qml"
 fi
+if has_feat "tray-overflow-dnd"; then
+    cp "$CUSTOM_DIR/TrayService.qml" "$II/services/TrayService.qml"
+    cp "$CUSTOM_DIR/SysTray.qml" "$BAR/SysTray.qml"
+    cp "$CUSTOM_DIR/SysTrayItem.qml" "$BAR/SysTrayItem.qml"
+    python3 - "$II/modules/common/Config.qml" <<'PY_TRAY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+if not p.exists():
+    sys.exit(0)
+src = p.read_text(encoding="utf-8")
+anchor = "                property bool filterPassive: true\n"
+insert = (
+    "                property int maxVisibleItems: 5\n"
+    "                property list<string> itemOrder: []\n"
+)
+if "property int maxVisibleItems:" not in src and anchor in src:
+    src = src.replace(anchor, anchor + insert, 1)
+    p.write_text(src, encoding="utf-8")
+    print("  Config.qml: tray.maxVisibleItems & tray.itemOrder eklendi")
+PY_TRAY
+fi
 if has_feat "workspace-split"; then
     cp "$CUSTOM_DIR/apply-workspace-split.py" "$II/scripts/apply-workspace-split.py"
     chmod +x "$II/scripts/apply-workspace-split.py"
