@@ -23,12 +23,21 @@ What you tick is what gets installed. Features in `manifest.json` can list `path
 copied when that feature is chosen, and everything else is always installed. Your choice is remembered, so unchosen files are not
 reported as missing later. The Hyprland snippets (`execs.lua`, `keybinds.lua`) only act on a feature when its files exist.
 
+### Updates
+
+dotsync records a fingerprint (sha256) of every file it writes in `~/.local/state/dotsync/installed.json`. When the repo
+version of an installed file changes, the item shows up as an update: files still exactly as dotsync wrote them are updated,
+files you edited (or that have no record yet) are listed as locally modified and only overwritten if you tick that.
+An update you leave unticked is not asked again until the repo changes that file once more.
+
 ### CLI Commands
 
 ```bash
 dotsync setup              # Open the full installer UI (including declined items)
 dotsync status --sync      # Sync from GitHub and print JSON status
 dotsync apply <id...>      # Install specific items from CLI
+dotsync apply --update <id...> [--overwrite-modified <id...>]   # Update installed items
+dotsync apply --skip-updates <id...>                            # Skip the current updates of these items
 ```
 
 ---
@@ -85,5 +94,7 @@ illogical-impulse-kaan-custom
 ├── autologin-lock                  # (Optional, default off, sudo) Disables display managers and sets greetd
 │                                   # tty1 autologin directly into Hyprland + ii lock screen
 ├── default-file-manager            # Sets Dolphin as the default handler for folders (inode/directory)
-└── grub-theme                      # (Terminal, sudo) Installs Marathon-NewCascadia GRUB theme & /etc/default/grub settings
+├── grub-theme                      # (Terminal, sudo) Installs Marathon-NewCascadia GRUB theme & /etc/default/grub settings
+└── claude-latex-math               # (Terminal, sudo) Claude Code latex-math plugin: formulas drawn as images in kitty/Ghostty;
+                                    # installs TeX Live + ImageMagick
 ```

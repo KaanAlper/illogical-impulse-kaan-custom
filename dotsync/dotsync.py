@@ -5,14 +5,20 @@ Güvenlik modeli
   * Açılışta çalışan `boot` yalnızca VERİ okur (manifest + dosya varlığı + paket sorgusu).
     Manifestten gelen hiçbir komut kullanıcı onayı olmadan çalıştırılmaz.
   * Denetimler (`check`) bildirimsel: exists / file_has / file_lacks. Kabuk komutu yok.
-  * Dosya kurulumu yalnızca YEREL OLARAK OLMAYAN dosyaları kopyalar, varsa dokunmaz.
+  * Dosya kurulumu yerelde olmayan dosyaları kopyalar. Var olan bir dosyanın üzerine yalnızca
+    dotsync'in kendi yazdığı haliyle duruyorsa (parmak izi installed.json'daki kayıtla aynıysa)
+    yazar; yerelde değiştirilmiş ya da kaydı olmayan dosyaya kullanıcı seçmedikçe dokunmaz.
+  * `status` ve `boot` yalnızca dotsync'in kendi durum dizinine yazar (repo ile aynı olan
+    dosyaların parmak izini kaydeder).
   * Bu istemci repo'dan otomatik güncellenmez (bootstrap ile bir kez kurulur).
 
-Komutlar: status [--sync] [--include-declined] | apply ID... [--decline ID...] | decline ID... | reset | sync | boot | setup
+Komutlar: status [--sync] [--include-declined] | apply ID... [--decline ID...] [--update ID...]
+          [--overwrite-modified ID...] [--skip-updates ID...] | decline ID... | reset | sync | boot | setup
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shlex
@@ -196,6 +202,76 @@ def _failed_conditions(conds: Iterable[dict]) -> list[str]:
     return failed
 
 
+def _sha(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _all_file_pairs(item: dict, repo: Path, chosen: set[str] | None = None) -> list[tuple[str, Path, Path, bool]]:
+    """Öğenin kurduğu her dosya: (göreli ad, kaynak, hedef, çalıştırılabilir mi)."""
+    executable = set(item.get("executable", []))
+    pairs = [(rel, src, dest, rel in executable) for rel, src, dest in _file_pairs(item, repo, chosen)]
+    pairs += [
+        (rel, src, dest, rel.endswith(".sh") or rel in executable)
+        for rel, src, dest, _ow in _extra_file_pairs(item, repo, chosen)
+    ]
+    return pairs
+
+
+def scan_files(
+    item: dict, repo: Path, chosen: set[str] | None, installed: dict[str, str], skipped: dict[str, str]
+) -> dict:
+    """Var olan dosyaları repo ile karşılaştırır.
+
+    updates:   yerel dosya dotsync'in yazdığı gibi duruyor, repo değişmiş -> güvenle güncellenir.
+    modified:  yerel dosya repo'dan farklı ve kaydı yok ya da kayıttan farklı -> kullanıcıya sorulur.
+    identical: repo ile aynı olanlar (parmak izi kaydedilebilir).
+    Atlanmış bir güncelleme (skipped, repo'nun o anki parmak izi) repo yeniden değişene kadar listelenmez.
+    Listelerin girdileri: {"rel", "dest", "sha"} (sha = repo'daki dosyanın parmak izi).
+    """
+    out: dict = {"updates": [], "modified": [], "identical": {}}
+    if item["kind"] != "files" or ("when" in item and _failed_conditions(item["when"])):
+        return out
+    for rel, src, dest, _x in _all_file_pairs(item, repo, chosen):
+        if not os.path.lexists(dest) or dest.is_symlink() or not dest.is_file():
+            continue
+        src_sha, dest_sha = _sha(src), _sha(dest)
+        if src_sha == dest_sha:
+            out["identical"][str(dest)] = src_sha
+            continue
+        if skipped.get(str(dest)) == src_sha:
+            continue
+        kind = "updates" if installed.get(str(dest)) == dest_sha else "modified"
+        out[kind].append({"rel": rel, "dest": str(dest), "sha": src_sha})
+    return out
+
+
+def load_map(state: Path, name: str) -> dict[str, str]:
+    try:
+        data = json.loads((state / name).read_text(encoding="utf-8"))
+        return {str(k): str(v) for k, v in data.items()}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def save_map(state: Path, name: str, data: dict[str, str]) -> None:
+    state.mkdir(parents=True, exist_ok=True)
+    tmp = state / (name + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
+    tmp.replace(state / name)
+
+
+def adopt_identical(manifest: dict, repo: Path) -> None:
+    """Repo ile aynı duran dosyaların parmak izini kaydeder; böylece sonraki repo değişikliği güvenli güncelleme sayılır."""
+    state = state_dir()
+    installed = load_map(state, "installed.json")
+    chosen_by_item = load_chosen(state)
+    before = dict(installed)
+    for item in manifest["items"]:
+        installed.update(scan_files(item, repo, chosen_by_item.get(item["id"]), {}, {})["identical"])
+    if installed != before:
+        save_map(state, "installed.json", installed)
+
+
 def _missing(
     item: dict, repo: Path, is_pkg_installed: Callable[[str], bool], chosen: set[str] | None = None
 ) -> list[str]:
@@ -249,12 +325,23 @@ def compute_status(
     declined: set[str],
     is_pkg_installed: Callable[[str], bool] = _pacman_has,
     chosen_by_item: dict[str, set[str]] | None = None,
+    installed: dict[str, str] | None = None,
+    skipped: dict[str, str] | None = None,
 ) -> list[dict]:
     if chosen_by_item is None:
         chosen_by_item = load_chosen(state_dir())
+    if installed is None:
+        installed = load_map(state_dir(), "installed.json")
+    if skipped is None:
+        skipped = load_map(state_dir(), "skipped.json")
     status = []
     for item in manifest["items"]:
-        missing = _missing(item, repo, is_pkg_installed, chosen_by_item.get(item["id"]))
+        chosen = chosen_by_item.get(item["id"])
+        missing = _missing(item, repo, is_pkg_installed, chosen)
+        scan = scan_files(item, repo, chosen, installed, skipped)
+        updates = [e["rel"] for e in scan["updates"]]
+        modified = [e["rel"] for e in scan["modified"]]
+        state = "missing" if missing else ("update" if updates or modified else "ok")
         default_val = bool(item.get("default", True))
         if "default_when" in item:
             default_val = not _failed_conditions(item["default_when"])
@@ -264,8 +351,10 @@ def compute_status(
                 "title": item.get("title", item["id"]),
                 "desc": item.get("desc", ""),
                 "kind": item["kind"],
-                "state": "missing" if missing else "ok",
+                "state": state,
                 "missing": missing,
+                "updates": updates,
+                "modified": modified,
                 "declined": item["id"] in declined,
                 "terminal": bool(item.get("terminal")),
                 "default": default_val,
@@ -298,7 +387,7 @@ def save_chosen(state: Path, item_id: str, chosen: set[str] | None) -> None:
 
 
 def pending(status: list[dict]) -> list[dict]:
-    return [s for s in status if s["state"] == "missing" and not s["declined"]]
+    return [s for s in status if s["state"] in ("missing", "update") and not s["declined"]]
 
 
 # ----------------------------------------------------------------------------- declined
@@ -322,28 +411,43 @@ def save_declined(state: Path, ids: set[str]) -> None:
 # ----------------------------------------------------------------------------- install
 
 
-def install_files(item: dict, repo: Path, chosen: set[str] | None = None) -> list[str]:
-    """Yerelde olmayan dosyaları kopyalar; `overwrite: true` ise değişen dosyaları da günceller."""
-    executable = set(item.get("executable", []))
-    overwrite = bool(item.get("overwrite", False))
+def install_files(
+    item: dict,
+    repo: Path,
+    chosen: set[str] | None = None,
+    overwrite_modified: bool = False,
+    installed: dict[str, str] | None = None,
+    skipped: dict[str, str] | None = None,
+) -> list[str]:
+    """Yerelde olmayan dosyaları kopyalar ve dotsync'in yazdığı gibi duran eski dosyaları günceller.
+
+    Var olan bir dosya, parmak izi `installed` kaydıyla aynıysa güncellenir; kaydı yoksa ya da yerelde
+    değiştirilmişse yalnızca `overwrite_modified` ile üzerine yazılır. Repo'nun bu hali için atlanmış
+    (`skipped`) bir güncelleme uygulanmaz. `installed` verilirse yazılan ve repo ile zaten aynı olan
+    dosyaların parmak izi oraya kaydedilir.
+    """
     copied = []
-    for rel, src, dest in _file_pairs(item, repo, chosen):
+    for rel, src, dest, executable in _all_file_pairs(item, repo, chosen):
+        src_sha = _sha(src)
         if os.path.lexists(dest):
-            if not overwrite or dest.is_symlink() or src.read_bytes() == dest.read_bytes():
+            if dest.is_symlink() or not dest.is_file():
+                continue
+            dest_sha = _sha(dest)
+            if dest_sha == src_sha:
+                if installed is not None:
+                    installed[str(dest)] = src_sha
+                continue
+            if skipped is not None and skipped.get(str(dest)) == src_sha:
+                continue
+            untouched = installed is not None and installed.get(str(dest)) == dest_sha
+            if not (untouched or overwrite_modified):
                 continue
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dest)
-        if rel in executable:
+        if executable:
             dest.chmod(0o755)
-        copied.append(rel)
-    for rel, src, dest, ef_overwrite in _extra_file_pairs(item, repo, chosen):
-        if os.path.lexists(dest):
-            if not ef_overwrite or dest.is_symlink() or src.read_bytes() == dest.read_bytes():
-                continue
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, dest)
-        if rel.endswith(".sh") or rel in executable:
-            dest.chmod(0o755)
+        if installed is not None:
+            installed[str(dest)] = src_sha
         copied.append(rel)
     return copied
 
@@ -428,6 +532,7 @@ def _load(do_sync: bool) -> tuple[dict, Path]:
 
 def cmd_status(args: argparse.Namespace) -> int:
     manifest, repo = _load(args.sync)
+    adopt_identical(manifest, repo)
     declined = set() if args.include_declined else load_declined(state_dir())
     status = compute_status(manifest, repo, declined)
     print(json.dumps({"items": status, "pending": [s["id"] for s in pending(status)]}, ensure_ascii=False))
@@ -519,7 +624,10 @@ def _install_features(
 def cmd_apply(args: argparse.Namespace) -> int:
     manifest, repo = _load(False)
     by_id = {i["id"]: i for i in manifest["items"]}
-    unknown = [i for i in args.ids + args.decline if i not in by_id]
+    unknown = [
+        i for i in args.ids + args.decline + args.update + args.overwrite_modified + args.skip_updates
+        if i not in by_id
+    ]
     if unknown:
         _emit(event="error", detail=f"bilinmeyen öğe: {', '.join(unknown)}")
         return 2
@@ -532,6 +640,15 @@ def cmd_apply(args: argparse.Namespace) -> int:
 
     state = state_dir()
     save_declined(state, (load_declined(state) | set(args.decline)) - set(args.ids))
+    installed = load_map(state, "installed.json")
+    skipped = load_map(state, "skipped.json")
+    chosen_by_item = load_chosen(state)
+
+    # Atlanan güncellemeler: repo'daki bu hal için bir daha sorulmaz (repo yeniden değişirse sorulur)
+    for iid in args.skip_updates:
+        scan = scan_files(by_id[iid], repo, chosen_by_item.get(iid), installed, {})
+        for e in scan["updates"] + scan["modified"]:
+            skipped[e["dest"]] = e["sha"]
 
     feature_map: dict[str, str] = {}
     for spec in getattr(args, "features", []) or []:
@@ -568,11 +685,15 @@ def cmd_apply(args: argparse.Namespace) -> int:
                 feat_ok, feat_note = _install_features(item, chosen, repo, item_env, bool(sudo))
             if item["kind"] == "files":
                 save_chosen(state, iid, chosen)
-            copied = install_files(item, repo, chosen) if item["kind"] == "files" else []
+            copied = (
+                install_files(item, repo, chosen, iid in args.overwrite_modified, installed, skipped)
+                if item["kind"] == "files" else []
+            )
             ran = _run_install(item, repo, item_env) and _run_post(item, item_env)
             # Çıkış koduna değil gerçek duruma güven: öğe artık eksiksiz mi?
+            # (üzerine yazılmayan, yerelde değiştirilmiş dosyalar öğeyi eksik yapmaz)
             now = {s["id"]: s for s in compute_status(manifest, repo, set())}[iid]
-            ok = ran and feat_ok and now["state"] == "ok"
+            ok = ran and feat_ok and now["state"] != "missing"
             detail = f"{len(copied)} dosya kopyalandı" if item["kind"] == "files" and copied else ("uygulandı" if item["kind"] == "files" else "")
             if not ok and now["missing"]:
                 detail = "eksik kaldı: " + ", ".join(now["missing"][:3])
@@ -582,6 +703,29 @@ def cmd_apply(args: argparse.Namespace) -> int:
             ok, detail = False, str(exc)
         done[iid] = ok
         _emit(event="done", id=iid, ok=ok, detail=detail)
+
+    # Kurulu öğelerin güncellemesi: kayıtlı özellik seçimiyle, paket kurulumu olmadan; dosya değiştiyse `post` çalışır
+    for item in [i for i in manifest["items"] if i["id"] in set(args.update) - set(args.ids)]:
+        iid = item["id"]
+        _emit(event="start", id=iid)
+        try:
+            chosen = chosen_by_item.get(iid)
+            overwrite = iid in args.overwrite_modified
+            # Üzerine yaz seçildiyse daha önce atlanmış olanlar da yazılır
+            copied = install_files(item, repo, chosen, overwrite, installed, None if overwrite else skipped)
+            # Üzerine yazılmayan yerel değişiklikler: repo'nun bu hali için bir daha sorulmaz
+            for e in scan_files(item, repo, chosen, installed, {})["modified"]:
+                skipped[e["dest"]] = e["sha"]
+            env = {**os.environ, "DOTSYNC_FEATURES": ",".join(sorted(chosen)) if chosen is not None else "all"}
+            ok = _run_post(item, env) if copied else True
+            detail = f"{len(copied)} dosya güncellendi" if copied else "değişiklik yok"
+        except OSError as exc:
+            ok, detail = False, str(exc)
+        done[iid] = ok
+        _emit(event="done", id=iid, ok=ok, detail=detail)
+
+    save_map(state, "installed.json", installed)
+    save_map(state, "skipped.json", skipped)
 
     if terminal_batch:
         for item in terminal_batch:
@@ -638,6 +782,7 @@ def cmd_boot(_args: argparse.Namespace) -> int:
     except ManifestError as exc:
         print(f"dotsync: {exc}", file=sys.stderr)
         return 0
+    adopt_identical(manifest, repo)
     status = compute_status(manifest, repo, load_declined(state_dir()))
     if not pending(status) or os.environ.get("DOTSYNC_NO_UI"):
         return 0
@@ -667,6 +812,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--features", nargs="*", default=[], help="id:feat1,feat2 biçiminde alt özellik seçimi")
     p.add_argument("--skip-feature-install", action="store_true", help="özelliklerin paket kurulumlarını atla (Daha sonra)")
     p.add_argument("--password-stdin", action="store_true", help="yönetici parolasını stdin'den oku; terminal açmadan kur")
+    p.add_argument("--update", nargs="*", default=[], help="kurulu öğenin eskiyen dosyalarını güncelle")
+    p.add_argument("--overwrite-modified", nargs="*", default=[], help="bu öğelerde yerelde değiştirilmiş dosyaların da üzerine yaz")
+    p.add_argument("--skip-updates", nargs="*", default=[], help="bu öğelerin şu anki güncellemelerini atla (repo yeniden değişince sorulur)")
     p.set_defaults(fn=cmd_apply)
 
     p = sub.add_parser("decline")

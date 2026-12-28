@@ -293,6 +293,25 @@
       ],
       "terminal": true,
       "install": "bash {repo}/items/pacman-config/install.sh makepkg-aria2"
+    },
+    {
+      "id": "claude-latex-math",
+      "title": "Claude: LaTeX formülleri resim olarak",
+      "desc": "Claude Code'un latex-math eklentisi: yanıtlardaki formülleri terminalde (kitty/Ghostty) resim olarak çizer. TeX Live ve ImageMagick'i kurar. Yönetici parolası ister.",
+      "kind": "check",
+      "check": [
+        {
+          "file_has": ["~/.claude/settings.json", "\"latex-math@claude-latex-math\": true"]
+        },
+        {
+          "exists": "/usr/bin/dvipng"
+        },
+        {
+          "exists": "/usr/bin/magick"
+        }
+      ],
+      "terminal": true,
+      "install": "bash {repo}/items/claude-latex-math/install.sh"
     }
   ]
 }

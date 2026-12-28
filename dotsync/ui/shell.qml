@@ -37,6 +37,7 @@ ShellRoot {
     property bool loading: true
     property string loadError: ""
     property int selectedCount: 0
+    property int updateCount: 0             // listedeki güncelleme kartları (kurulu, eskiyen öğeler)
     property int applyTotal: 0
     property int applyDone: 0
     property bool allOk: true
@@ -57,7 +58,8 @@ ShellRoot {
         ListElement { sid: "client"; label: "Installer (dotsync) kuruluyor"; st: "wait" }
         ListElement { sid: "cache"; label: "Ayar deposu hazırlanıyor"; st: "wait" }
     }
-    ListModel { id: items }      // id,title,desc,kind,terminal,missing,checked,partial,expanded,featuresJson,runState,detail
+    ListModel { id: items }      // id,title,desc,kind,terminal,missing,checked,partial,expanded,featuresJson,runState,detail,
+                                 // isUpdate,updates,modified,overwriteMod (güncelleme kartı: eskiyen / yerelde değiştirilmiş dosyalar)
     ListModel { id: installedItems }
     property bool showInstalled: false
     ListModel { id: resultRows }
@@ -87,6 +89,8 @@ ShellRoot {
 
     function toggleAllFeatures(idx, newVal) {
         var it = items.get(idx);
+        // Yalnızca yerelde değiştirilmiş dosyası olan güncelleme kartında seçmek = üzerine yazmak
+        if (it.isUpdate && it.updates === "") items.setProperty(idx, "overwriteMod", newVal);
         var feats = JSON.parse(it.featuresJson || "[]");
         for (var j = 0; j < feats.length; j++) {
             feats[j].checked = newVal;
@@ -141,6 +145,16 @@ ShellRoot {
     function badgeFg(id) { return Qt.hsla(hueOf(id), 0.75, 0.80, 1); }
     function initialOf(title) { return (title || "?").trim().charAt(0).toUpperCase(); }
 
+    // Güncelleme kartında "değiştirdiklerimin de üzerine yaz"; açılınca kart da seçilir
+    function toggleOverwrite(idx) {
+        var it = items.get(idx);
+        var v = !it.overwriteMod;
+        items.setProperty(idx, "overwriteMod", v);
+        if (v) items.setProperty(idx, "checked", true);
+        else if (it.updates === "") items.setProperty(idx, "checked", false);
+        root.recount();
+    }
+
     function recount() {
         var n = 0;
         for (var i = 0; i < items.count; i++) if (items.get(i).checked) n++;
@@ -160,7 +174,7 @@ ShellRoot {
         adminItems.clear();
         for (var i = 0; i < items.count; i++) {
             var it = items.get(i);
-            if (!it.checked) continue;
+            if (!it.checked || it.isUpdate) continue;   // güncelleme yalnızca dosya kopyalar
             if (needsAdmin(it)) adminItems.append({ title: it.title, missing: it.missing });
             var fl = JSON.parse(it.featuresJson || "[]");
             for (var j = 0; j < fl.length; j++) {
@@ -193,8 +207,16 @@ ShellRoot {
 
     function startApply(usePw, later) {
         var ids = [], declines = [], featArgs = [];
+        var updIds = [], owIds = [], skipIds = [];
         for (var i = 0; i < items.count; i++) {
             var it = items.get(i);
+            if (it.isUpdate) {
+                // Seçilmeyen güncelleme reddedilmez, yalnızca repo'nun bu hali için atlanır
+                if (it.checked) updIds.push(it.id); else skipIds.push(it.id);
+                if (it.checked && it.overwriteMod) owIds.push(it.id);
+                items.setProperty(i, "runState", it.checked ? "wait" : "skip");
+                continue;
+            }
             if (later && it.checked && needsAdmin(it)) {
                 items.setProperty(i, "runState", "skip");
                 continue;
@@ -228,15 +250,18 @@ ShellRoot {
         var args = ["python3", root.bin, "apply"].concat(ids);
         if (declines.length) args = args.concat(["--decline"]).concat(declines);
         if (featArgs.length) args = args.concat(["--features"]).concat(featArgs);
+        if (updIds.length) args = args.concat(["--update"]).concat(updIds);
+        if (owIds.length) args = args.concat(["--overwrite-modified"]).concat(owIds);
+        if (skipIds.length) args = args.concat(["--skip-updates"]).concat(skipIds);
         if (usePw) args = args.concat(["--password-stdin"]);
         if (later) args = args.concat(["--skip-feature-install"]);
         pwMode = !!usePw;
-        deferredOnly = !!later && ids.length === 0;
+        deferredOnly = !!later && ids.length === 0 && updIds.length === 0;
         applyProc.command = args;
-        applyTotal = ids.length;
+        applyTotal = ids.length + updIds.length;
         applyDone = 0;
         allOk = true;
-        if (ids.length === 0 && declines.length === 0) { page = 3; return; }
+        if (ids.length === 0 && declines.length === 0 && updIds.length === 0 && skipIds.length === 0) { page = 3; return; }
         page = 2;
         applyProc.running = true;
         if (usePw) { pwWriteTimer.target = applyProc; pwWriteTimer.restart(); }
@@ -273,9 +298,24 @@ ShellRoot {
                     var data = JSON.parse(text);
                     items.clear();
                     installedItems.clear();
+                    var nUpd = 0;
                     for (var i = 0; i < data.items.length; i++) {
                         var s = data.items[i];
                         var isInstalled = (s.state === "ok");
+                        if (s.state === "update" && !s.declined) {
+                            // Kurulu ama eskiyen öğe: özellik seçimi değişmez, yalnızca dosyalar güncellenir.
+                            // Yerelde değiştirilmiş dosyalar varsayılan olarak korunur.
+                            var upd = s.updates || [], mod = s.modified || [];
+                            items.append({
+                                id: s.id, title: s.title, desc: s.desc, kind: s.kind,
+                                terminal: false, missing: "",
+                                checked: upd.length > 0, partial: false, expanded: false,
+                                featuresJson: "[]", runState: "idle", detail: "",
+                                isUpdate: true, updates: upd.join(", "), modified: mod.join(", "), overwriteMod: false
+                            });
+                            nUpd++;
+                            continue;
+                        }
                         if (!isInstalled && (s.state !== "missing" || s.declined)) continue;
                         var defChecked = isInstalled ? true : (s.default !== false);
                         var rawFeats = s.features || [];
@@ -312,9 +352,11 @@ ShellRoot {
                             terminal: s.terminal, missing: s.missing.join(", "),
                             checked: defChecked, partial: false, expanded: false,
                             featuresJson: JSON.stringify(feats),
-                            runState: "idle", detail: ""
+                            runState: "idle", detail: "",
+                            isUpdate: false, updates: "", modified: "", overwriteMod: false
                         });
                     }
+                    root.updateCount = nUpd;
                     root.recount();
                     root.loading = false;
                     if (items.count === 0 && !(root.setupMode && installedItems.count > 0)) {
@@ -523,7 +565,11 @@ ShellRoot {
                             spacing: 14
 
                             Text {
-                                text: root.loading ? "Denetleniyor…" : (root.setupMode ? "Neleri kuralım?" : "Yerelde eksik olanlar")
+                                text: root.loading ? "Denetleniyor…"
+                                    : root.setupMode ? "Neleri kuralım?"
+                                    : root.updateCount === 0 ? "Yerelde eksik olanlar"
+                                    : root.updateCount === items.count ? "Güncellemeler var"
+                                    : "Eksikler ve güncellemeler"
                                 color: root.cFg; font.pixelSize: 24; font.weight: Font.DemiBold
                             }
                             Text {
@@ -531,7 +577,9 @@ ShellRoot {
                                 wrapMode: Text.WordWrap
                                 text: root.loadError ? root.loadError
                                     : (!root.loading && items.count === 0) ? "Bu bilgisayarda eksik bir şey yok. Kurulu olanlar aşağıda listelendi."
-                                    : "GitHub'daki ayarlarında olup bu bilgisayarda bulunmayanlar. İndirmek istediklerini işaretle; işaretlemediklerin için bir daha sorulmaz."
+                                    : root.updateCount === items.count
+                                    ? "Kurulu olanların GitHub'daki hali değişmiş. Güncellemek istediklerini işaretle; değiştirdiğin dosyaların üzerine sen seçmedikçe yazılmaz."
+                                    : "GitHub'daki ayarlarında olup bu bilgisayarda bulunmayanlar ve güncellemesi olanlar. İstediklerini işaretle; değiştirdiğin dosyaların üzerine sen seçmedikçe yazılmaz."
                                 color: root.loadError ? root.cErr : root.cSub
                                 font.pixelSize: 13
                             }
@@ -617,6 +665,12 @@ ShellRoot {
                                                         implicitWidth: termLabel.implicitWidth + 14; implicitHeight: 20
                                                         Text { id: termLabel; anchors.centerIn: parent; text: "terminalde"; color: root.cSub; font.pixelSize: 11 }
                                                     }
+                                                    Rectangle {
+                                                        visible: model.isUpdate
+                                                        radius: 8; color: Qt.rgba(0.714, 0.616, 0.973, 0.18)
+                                                        implicitWidth: updLabel.implicitWidth + 14; implicitHeight: 20
+                                                        Text { id: updLabel; anchors.centerIn: parent; text: "güncelleme"; color: root.cAccent; font.pixelSize: 11 }
+                                                    }
                                                     Item { Layout.fillWidth: true }
                                                 }
                                                 Text {
@@ -633,6 +687,55 @@ ShellRoot {
                                                     elide: Text.ElideRight
                                                     text: "Eksik: " + model.missing
                                                     color: root.cDim; font.pixelSize: 11
+                                                }
+                                                Text {
+                                                    visible: model.isUpdate && model.updates !== ""
+                                                    Layout.fillWidth: true
+                                                    wrapMode: Text.WordWrap; maximumLineCount: 2; elide: Text.ElideRight
+                                                    text: "Güncellenecek: " + model.updates
+                                                    color: root.cDim; font.pixelSize: 11
+                                                }
+                                                // Yerelde değiştirilmiş dosyalar: yalnızca istenirse üzerine yazılır
+                                                Item {
+                                                    visible: model.isUpdate && model.modified !== ""
+                                                    Layout.fillWidth: true
+                                                    Layout.topMargin: 4
+                                                    implicitHeight: owRow.implicitHeight
+                                                    RowLayout {
+                                                        id: owRow
+                                                        anchors { left: parent.left; right: parent.right; top: parent.top }
+                                                        spacing: 8
+                                                        Rectangle {
+                                                            Layout.alignment: Qt.AlignTop
+                                                            width: 18; height: 18; radius: 6
+                                                            color: model.overwriteMod ? root.cAccent : "transparent"
+                                                            border.color: model.overwriteMod ? root.cAccent : root.cDim
+                                                            border.width: 2
+                                                            Text { anchors.centerIn: parent; text: "✓"; visible: model.overwriteMod; color: root.cBg; font.pixelSize: 11; font.weight: Font.Bold }
+                                                        }
+                                                        ColumnLayout {
+                                                            Layout.fillWidth: true
+                                                            spacing: 1
+                                                            Text {
+                                                                text: "Değiştirdiğin dosyaların da üzerine yaz"
+                                                                color: root.cFg; font.pixelSize: 12
+                                                            }
+                                                            Text {
+                                                                Layout.fillWidth: true
+                                                                wrapMode: Text.WordWrap; maximumLineCount: 2; elide: Text.ElideRight
+                                                                text: model.modified
+                                                                color: root.cDim; font.pixelSize: 11
+                                                            }
+                                                        }
+                                                    }
+                                                    MouseArea {
+                                                        anchors.fill: parent
+                                                        cursorShape: Qt.PointingHandCursor
+                                                        onClicked: mouse => {
+                                                            mouse.accepted = true;
+                                                            root.toggleOverwrite(card.cardIdx);
+                                                        }
+                                                    }
                                                 }
                                             }
 

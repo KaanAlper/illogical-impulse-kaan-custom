@@ -10,6 +10,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "dotsync"))
 import dotsync  # noqa: E402
 
 
+REPO_TEXT = {"one.txt": "1", "run.sh": "#!/bin/sh\n", "sub/two.txt": "2"}
+
+
 def make_repo(tmp_path: Path) -> Path:
     repo = tmp_path / "repo"
     (repo / "items/a/sub").mkdir(parents=True, exist_ok=True)
@@ -75,7 +78,7 @@ def test_files_item_ok_when_all_present(tmp_path):
     dest = tmp_path / "home/a"
     (dest / "sub").mkdir(parents=True)
     for rel in ("one.txt", "run.sh", "sub/two.txt"):
-        (dest / rel).write_text("x")
+        (dest / rel).write_text(REPO_TEXT[rel])  # repo ile aynı içerik
     assert states(tmp_path)["a"]["state"] == "ok"
 
 
@@ -329,7 +332,7 @@ def test_files_item_with_check_fails_if_check_fails_even_if_files_exist(tmp_path
     dest = tmp_path / "home/a"
     (dest / "sub").mkdir(parents=True)
     for rel in ("one.txt", "run.sh", "sub/two.txt"):
-        (dest / rel).write_text("x")
+        (dest / rel).write_text(REPO_TEXT[rel])  # repo ile aynı içerik
 
     # Ama check dosyası yok/içermiyor -> missing olmalı:
     s = dotsync.compute_status(dotsync.load_manifest(repo), repo, set())[0]
@@ -476,10 +479,15 @@ def test_extra_files_and_overwrite_and_when(tmp_path):
     assert st[0]["state"] == "missing"
     assert sorted(st[0]["missing"]) == ["items/extra/base.lua", "items/extra/feat.lua"]
 
+    # Kaydı olmayan, repo'dan farklı app.sh yerelde değiştirilmiş sayılır: `overwrite` bayrağı olsa da
+    # yalnızca istenirse üzerine yazılır.
     copied = dotsync.install_files(item, repo, {"on"})
-    assert sorted(copied) == ["app.sh", "items/extra/base.lua", "items/extra/feat.lua"]
-    assert (dest / "app.sh").read_text() == "new-app\n"
+    assert sorted(copied) == ["items/extra/base.lua", "items/extra/feat.lua"]
+    assert (dest / "app.sh").read_text() == "old-app\n"
     assert not (extra_dest / "off.lua").exists()
+    assert dotsync.install_files(item, repo, {"on"}, overwrite_modified=True) == ["app.sh"]
+    assert (dest / "app.sh").read_text() == "new-app\n"
+    assert os.access(dest / "app.sh", os.X_OK)
 
     # `when` koşulu sağlanmıyorsa öğe eksik sayılmaz
     gated = {
@@ -508,3 +516,84 @@ def test_extra_files_and_overwrite_and_when(tmp_path):
     st_dw2 = dotsync.compute_status({"schema": 1, "items": [dw]}, repo, set(), lambda p: True)
     assert st_dw2[0]["default"] is True
 
+
+
+# ------------------------------------------------------------------ güncellemeler
+
+
+def status_of(capsys, iid):
+    capsys.readouterr()
+    dotsync.main(["status"])
+    data = json.loads(capsys.readouterr().out)
+    return {i["id"]: i for i in data["items"]}[iid], data["pending"]
+
+
+def test_untouched_file_is_offered_as_update_and_updated(cli_env, capsys):
+    dotsync.main(["apply", "a"])
+    repo = dotsync.repo_dir()
+    (repo / "items/a/one.txt").write_text("1-yeni")
+    s, pend = status_of(capsys, "a")
+    assert s["state"] == "update"
+    assert s["updates"] == ["one.txt"] and s["modified"] == []
+    assert "a" in pend
+    assert dotsync.main(["apply", "--update", "a"]) == 0
+    done = [e for e in events(capsys) if e["event"] == "done"][0]
+    assert done == {"event": "done", "id": "a", "ok": True, "detail": "1 dosya güncellendi"}
+    assert (cli_env / "home/a/one.txt").read_text() == "1-yeni"
+    assert status_of(capsys, "a")[0]["state"] == "ok"
+
+
+def test_locally_modified_file_is_kept_unless_overwrite_is_asked(cli_env, capsys):
+    dotsync.main(["apply", "a"])
+    repo = dotsync.repo_dir()
+    local = cli_env / "home/a/one.txt"
+    local.write_text("benim")                      # kullanıcı değiştirdi
+    (repo / "items/a/one.txt").write_text("1-yeni")  # repo da değişti
+    s, _ = status_of(capsys, "a")
+    assert s["state"] == "update" and s["modified"] == ["one.txt"] and s["updates"] == []
+
+    dotsync.main(["apply", "--update", "a"])
+    assert local.read_text() == "benim"
+    s, pend = status_of(capsys, "a")
+    assert s["state"] == "ok" and "a" not in pend   # repo'nun bu hali için bir daha sorulmaz
+
+    (repo / "items/a/one.txt").write_text("1-daha-yeni")
+    assert status_of(capsys, "a")[0]["modified"] == ["one.txt"]   # repo yeniden değişti -> sorulur
+    dotsync.main(["apply", "--update", "a", "--overwrite-modified", "a"])
+    assert local.read_text() == "1-daha-yeni"
+
+
+def test_files_without_record_are_modified_but_identical_ones_are_adopted(cli_env, capsys):
+    dest = cli_env / "home/a"
+    (dest / "sub").mkdir(parents=True)
+    (dest / "one.txt").write_text("1")        # repo ile aynı, kaydı yok
+    (dest / "run.sh").write_text("eski")      # repo'dan farklı, kaydı yok
+    (dest / "sub/two.txt").write_text("2")
+    s, _ = status_of(capsys, "a")
+    assert s["state"] == "update" and s["modified"] == ["run.sh"] and s["updates"] == []
+    (dotsync.repo_dir() / "items/a/one.txt").write_text("1-yeni")
+    s, _ = status_of(capsys, "a")
+    assert s["updates"] == ["one.txt"]        # aynı duran dosyanın parmak izi kaydedilmişti
+
+
+def test_skip_updates_hides_until_repo_changes_and_post_runs_only_on_change(cli_env, capsys):
+    repo = dotsync.repo_dir()
+    marker = cli_env / "post-ran"
+    manifest = json.loads((repo / "manifest.json").read_text())
+    manifest["items"][0]["post"] = [f"echo x >> {marker}"]
+    (repo / "manifest.json").write_text(json.dumps(manifest))
+    dotsync.main(["apply", "a"])
+    marker.unlink()
+
+    (repo / "items/a/one.txt").write_text("1-yeni")
+    dotsync.main(["apply", "--skip-updates", "a"])
+    s, pend = status_of(capsys, "a")
+    assert s["state"] == "ok" and "a" not in pend
+    assert (cli_env / "home/a/one.txt").read_text() == "1"
+
+    dotsync.main(["apply", "--update", "a"])     # atlanmış: kopyalanacak bir şey yok
+    assert not marker.exists()
+    (repo / "items/a/one.txt").write_text("1-daha-yeni")
+    dotsync.main(["apply", "--update", "a"])
+    assert marker.exists()
+    assert (cli_env / "home/a/one.txt").read_text() == "1-daha-yeni"
