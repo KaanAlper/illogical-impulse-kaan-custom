@@ -65,8 +65,10 @@ illogical-impulse-kaan-custom
 │   │                               # (CLIs you skip are offered inside Super+A when you open that tab)
 │   ├── everything-search           # Everything (#) file search via plocate + systemd timer, sort/filter toolbar,
 │   │                               # Super+B (files #) and Super+P (all apps A-Z !)
-│   └── workspace-split             # Per-monitor workspace splitting in Bar Settings, dims unfocused monitor
-│                                   # workspace indicator, Ctrl+Super+Left/Right (+Shift) cross-monitor navigation
+│   ├── workspace-split             # Per-monitor workspace splitting in Bar Settings, dims unfocused monitor
+│   │                               # workspace indicator, Ctrl+Super+Left/Right (+Shift) cross-monitor navigation
+│   └── split-maximize              # Super+D tap: maximize / restore. Hold Super+D, pick a second window with the arrows,
+│                                   # release: both go side by side maximized, the rest hide until the next tap
 │
 ├── hypr-custom — Hyprland custom configuration (~/.config/hypr/custom, non-destructive)
 │   └── bootsplash                  # Boot splash logo; shown automatically when Hyprland starts
