@@ -180,5 +180,7 @@
   "Open page": "Sayfayı aç",
   "Opened in browser — after downloading, check the History tab.": "Tarayıcıda açıldı — indirdikten sonra Geçmiş sekmesine bak.",
   "Locked": "Kilitli",
-  "Lock position": "Konumu kilitle"
+  "Lock position": "Konumu kilitle",
+  "Original (%1p)": "Orijinal (%1p)",
+  "Original (%1)": "Orijinal (%1)"
 }
