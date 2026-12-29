@@ -24,17 +24,27 @@ ShellRoot {
     readonly property string bin: Quickshell.env("DOTSYNC_BIN") || (Quickshell.env("HOME") + "/.local/share/dotsync/client/dotsync.py")
 
     // Modlar: boot (varsayılan, yalnızca eksik varsa açılır) | setup (her zaman açılır) |
-    // bootstrap (ilk kurulum: önce installer'ın kendisi kurulur, sonra setup gibi devam eder)
+    // bootstrap (ilk kurulum: önce installer'ın kendisi kurulur, sonra setup gibi devam eder) |
+    // self-update (önce dotsync'in kendisi güncellenir, sonra yeni sürümle eklentiler denetlenir) |
+    // self-updated (dotsync güncellendi ve eklentilerde başka eksik/güncelleme yok)
+    readonly property string mode: Quickshell.env("DOTSYNC_MODE") || ""
+    readonly property string originMode: Quickshell.env("DOTSYNC_ORIGIN_MODE") || ""
     readonly property string bootstrapPath: Quickshell.env("DOTSYNC_BOOTSTRAP") || ""
     readonly property bool bootstrapMode: bootstrapPath !== ""
-    readonly property bool setupMode: bootstrapMode || Quickshell.env("DOTSYNC_MODE") === "setup"
+    readonly property bool selfUpdateMode: !bootstrapMode && mode === "self-update"
+    readonly property bool selfUpdatedMode: !bootstrapMode && mode === "self-updated"
+    readonly property bool setupMode: bootstrapMode || mode === "setup" || originMode === "setup"
 
-    // 0 = installer kurulumu (yalnızca ilk kurulumda), 1 = eksikler, 2 = ilerleme, 3 = sonuç
-    readonly property int firstPage: bootstrapMode ? 0 : 1
-    property int page: firstPage
-    property bool nothingToDo: false
+    // 0 = installer kurulumu / dotsync güncellemesi, 1 = eksikler, 2 = ilerleme, 3 = sonuç
+    readonly property int firstPage: (bootstrapMode || selfUpdateMode) ? 0 : 1
+    property int page: selfUpdatedMode ? 3 : firstPage
+    property bool nothingToDo: selfUpdatedMode
     property bool bootFailed: false
-    property bool loading: true
+    property bool selfLoading: false
+    property bool selfApplying: false
+    property string selfError: ""
+    property string selfFiles: ""
+    property bool loading: !selfUpdatedMode
     property string loadError: ""
     property int selectedCount: 0
     property int updateCount: 0             // listedeki güncelleme kartları (kurulu, eskiyen öğeler)
@@ -435,9 +445,66 @@ ShellRoot {
     }
     Timer { id: afterBootstrap; interval: 700; onTriggered: root.load() }
 
+    Process {
+        id: selfCheckProc
+        command: root.setupMode
+            ? ["python3", root.bin, "self-update", "--check", "--include-skipped"]
+            : ["python3", root.bin, "self-update", "--check"]
+        stdout: StdioCollector {
+            onStreamFinished: {
+                root.selfLoading = false;
+                try {
+                    var data = JSON.parse(text);
+                    root.selfFiles = (data.files || []).join(", ");
+                    if (!data.available) root.load();
+                } catch (err) {
+                    root.selfError = "dotsync güncelleme bilgisi okunamadı";
+                }
+            }
+        }
+        onExited: code => {
+            root.selfLoading = false;
+            if (code !== 0 && !root.selfError) root.selfError = "dotsync denetlenemedi (kod " + code + ")";
+        }
+    }
+
+    Process {
+        id: selfApplyProc
+        command: ["python3", root.bin, "self-update"]
+        stdout: SplitParser {
+            onRead: line => {
+                if (!line) return;
+                try {
+                    var e = JSON.parse(line);
+                    if (e.event === "done" && !e.ok) root.selfError = e.detail || "dotsync güncellenemedi";
+                    else if (e.event === "error") root.selfError = e.detail || "dotsync güncellenemedi";
+                } catch (err) {}
+            }
+        }
+        onExited: code => {
+            root.selfApplying = false;
+            if (code === 0 && root.selfError === "") {
+                Qt.quit();
+            } else if (root.selfError === "") {
+                root.selfError = "dotsync güncellenemedi (kod " + code + ")";
+            }
+        }
+    }
+
+    Process {
+        id: selfSkipProc
+        command: ["python3", root.bin, "self-update", "--skip"]
+        onExited: root.load()
+    }
+
     Process { id: resetProc; command: ["python3", root.bin, "reset"]; onExited: root.load() }
 
-    Component.onCompleted: { if (bootstrapMode) bootstrapProc.running = true; else load(); }
+    Component.onCompleted: {
+        if (bootstrapMode) bootstrapProc.running = true;
+        else if (selfUpdateMode) { selfLoading = true; selfCheckProc.running = true; }
+        else if (selfUpdatedMode) { nothingToDo = true; allOk = true; loading = false; page = 3; }
+        else load();
+    }
 
     FloatingWindow {
         id: win
@@ -457,7 +524,7 @@ ShellRoot {
             border.width: 1
             clip: true
             focus: true
-            Keys.onEscapePressed: Qt.quit()
+            Keys.onEscapePressed: if (!root.selfApplying) Qt.quit()
 
             // ---- üst şerit: ad, adım noktaları, kapat
             Item {
@@ -472,7 +539,7 @@ ShellRoot {
                     anchors.centerIn: parent
                     spacing: 8
                     Repeater {
-                        model: root.bootstrapMode ? 4 : 3
+                        model: (root.bootstrapMode || root.selfUpdateMode) ? 4 : 3
                         Rectangle {
                             width: (index + root.firstPage) === root.page ? 22 : 8
                             height: 8
@@ -507,10 +574,11 @@ ShellRoot {
                     height: viewport.height
                     Behavior on x { NumberAnimation { duration: 220; easing.type: Easing.OutCubic } }
 
-                    // ============ Sayfa 0: installer kurulumu (yalnızca ilk kurulumda görünür)
+                    // ============ Sayfa 0: installer kurulumu (ilk kurulum) veya dotsync kendi güncellemesi
                     Item {
                         width: viewport.width; height: viewport.height
                         ColumnLayout {
+                            visible: root.bootstrapMode
                             anchors { fill: parent; leftMargin: 32; rightMargin: 32; topMargin: 4; bottomMargin: 24 }
                             spacing: 14
                             Text { text: "Kuruluma hoş geldin"; color: root.cFg; font.pixelSize: 24; font.weight: Font.DemiBold }
@@ -552,6 +620,151 @@ ShellRoot {
                                 color: root.cAccent
                                 Text { id: failTxt; anchors.centerIn: parent; text: "Kapat"; color: root.cBg; font.pixelSize: 14; font.weight: Font.DemiBold }
                                 MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: Qt.quit() }
+                            }
+                        }
+
+                        ColumnLayout {
+                            visible: root.selfUpdateMode
+                            anchors { fill: parent; leftMargin: 32; rightMargin: 32; topMargin: 4; bottomMargin: 24 }
+                            spacing: 14
+                            Text {
+                                text: root.selfApplying ? "dotsync güncelleniyor" : "dotsync güncellemesi var"
+                                color: root.cFg; font.pixelSize: 24; font.weight: Font.DemiBold
+                            }
+                            Text {
+                                Layout.fillWidth: true; wrapMode: Text.WordWrap
+                                text: root.selfError !== ""
+                                    ? root.selfError
+                                    : "Önce dotsync'in kendisi güncellenir; ardından eklenti ve ayar güncellemeleri yeni sürümle denetlenir."
+                                color: root.selfError !== "" ? root.cErr : root.cSub; font.pixelSize: 13
+                            }
+                            Rectangle {
+                                Layout.fillWidth: true
+                                implicitHeight: selfCardCol.implicitHeight + 32
+                                radius: 18
+                                color: root.cSurface
+                                border.color: Qt.rgba(0.714, 0.616, 0.973, 0.55)
+                                border.width: 1
+
+                                ColumnLayout {
+                                    id: selfCardCol
+                                    anchors { left: parent.left; right: parent.right; top: parent.top; margins: 16 }
+                                    spacing: 12
+
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 14
+                                        Rectangle {
+                                            Layout.alignment: Qt.AlignTop
+                                            implicitWidth: 46; implicitHeight: 46; radius: 14
+                                            color: root.badgeColor("dotsync")
+                                            Text {
+                                                anchors.centerIn: parent
+                                                text: "D"
+                                                color: root.badgeFg("dotsync")
+                                                font.pixelSize: 20; font.weight: Font.Bold
+                                            }
+                                        }
+                                        ColumnLayout {
+                                            Layout.fillWidth: true
+                                            spacing: 3
+                                            RowLayout {
+                                                Layout.fillWidth: true
+                                                spacing: 8
+                                                Text {
+                                                    text: "dotsync istemcisi"
+                                                    color: root.cFg; font.pixelSize: 16; font.weight: Font.DemiBold
+                                                }
+                                                Rectangle {
+                                                    radius: 8; color: Qt.rgba(0.714, 0.616, 0.973, 0.18)
+                                                    implicitWidth: selfUpdLbl.implicitWidth + 14; implicitHeight: 20
+                                                    Text { id: selfUpdLbl; anchors.centerIn: parent; text: "güncelleme"; color: root.cAccent; font.pixelSize: 11 }
+                                                }
+                                                Item { Layout.fillWidth: true }
+                                            }
+                                            Text {
+                                                Layout.fillWidth: true; wrapMode: Text.WordWrap
+                                                text: "Kurulum ve güncelleme istemcisi (dotsync.py ve arayüz). Güncellendikten sonra pencere yeni sürümle yeniden açılır."
+                                                color: root.cSub; font.pixelSize: 12
+                                            }
+                                            Text {
+                                                visible: root.selfLoading || root.selfFiles !== ""
+                                                Layout.fillWidth: true; wrapMode: Text.WordWrap; maximumLineCount: 3; elide: Text.ElideRight
+                                                text: root.selfLoading ? "Değişen dosyalar denetleniyor…" : ("Güncellenecek: " + root.selfFiles)
+                                                color: root.cDim; font.pixelSize: 11
+                                            }
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        visible: root.selfApplying
+                                        Layout.fillWidth: true; implicitHeight: 5; radius: 3; color: root.cSurface2; clip: true
+                                        Rectangle {
+                                            id: selfShimmer
+                                            height: parent.height; width: parent.width * 0.3; radius: 3; color: root.cAccent
+                                            SequentialAnimation on x {
+                                                running: root.selfApplying; loops: Animation.Infinite
+                                                NumberAnimation { from: -selfShimmer.width; to: selfShimmer.parent.width; duration: 1000; easing.type: Easing.InOutQuad }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Item { Layout.fillHeight: true }
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 12
+                                Text {
+                                    text: "Bu sürümü atla"
+                                    color: selfSkipArea.containsMouse ? root.cFg : root.cDim
+                                    font.pixelSize: 12
+                                    opacity: root.selfApplying ? 0.4 : 1
+                                    MouseArea {
+                                        id: selfSkipArea; anchors.fill: parent; hoverEnabled: true
+                                        enabled: !root.selfApplying && !root.selfLoading && !selfSkipProc.running
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: selfSkipProc.running = true
+                                    }
+                                }
+                                Item { Layout.fillWidth: true }
+                                Rectangle {
+                                    implicitWidth: selfLaterTxt.implicitWidth + 40; implicitHeight: 42; radius: 21
+                                    color: selfLaterArea.containsMouse ? root.cSurface2 : "transparent"
+                                    border.color: root.cOutline; border.width: 1
+                                    opacity: root.selfApplying ? 0.4 : 1
+                                    Text {
+                                        id: selfLaterTxt; anchors.centerIn: parent
+                                        text: root.setupMode ? "Geç" : "Şimdi değil"
+                                        color: root.cFg; font.pixelSize: 14
+                                    }
+                                    MouseArea {
+                                        id: selfLaterArea; anchors.fill: parent; hoverEnabled: true
+                                        enabled: !root.selfApplying
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: { if (root.setupMode) root.load(); else Qt.quit(); }
+                                    }
+                                }
+                                Rectangle {
+                                    implicitWidth: selfGoTxt.implicitWidth + 44; implicitHeight: 42; radius: 21
+                                    enabled: !root.selfLoading && !root.selfApplying
+                                    opacity: enabled ? 1 : 0.4
+                                    color: selfGoArea.pressed ? Qt.darker(root.cAccent, 1.15) : root.cAccent
+                                    Text {
+                                        id: selfGoTxt; anchors.centerIn: parent
+                                        text: root.selfApplying ? "Güncelleniyor…" : "Güncelle"
+                                        color: root.cBg; font.pixelSize: 14; font.weight: Font.DemiBold
+                                    }
+                                    MouseArea {
+                                        id: selfGoArea; anchors.fill: parent
+                                        enabled: !root.selfLoading && !root.selfApplying
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: {
+                                            root.selfError = "";
+                                            root.selfApplying = true;
+                                            selfApplyProc.running = true;
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -1410,12 +1623,16 @@ ShellRoot {
                             }
                             Text {
                                 Layout.alignment: Qt.AlignHCenter
-                                text: root.nothingToDo ? "Her şey zaten kurulu" : (root.allOk ? "Hazır" : "Bazı adımlar tamamlanamadı")
+                                text: root.selfUpdatedMode ? "dotsync güncellendi"
+                                    : root.nothingToDo ? "Her şey zaten kurulu"
+                                    : (root.allOk ? "Hazır" : "Bazı adımlar tamamlanamadı")
                                 color: root.cFg; font.pixelSize: 26; font.weight: Font.DemiBold
                             }
                             Text {
                                 Layout.fillWidth: true; horizontalAlignment: Text.AlignHCenter; wrapMode: Text.WordWrap
-                                text: root.deferredOnly
+                                text: root.selfUpdatedMode
+                                    ? "dotsync yeni sürüme güncellendi. Bu bilgisayarda eksik ya da güncel olmayan başka bir şey yok."
+                                    : root.deferredOnly
                                     ? "Daha sonra için bırakıldı. Bir sonraki açılışta tekrar sorulur."
                                     : root.nothingToDo
                                     ? "Bu bilgisayarda eksik bir şey yok. Sonraki açılışlarda yalnızca yeni bir şey eksik kalırsa sorulur."

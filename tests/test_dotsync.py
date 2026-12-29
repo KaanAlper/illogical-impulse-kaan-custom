@@ -597,3 +597,198 @@ def test_skip_updates_hides_until_repo_changes_and_post_runs_only_on_change(cli_
     dotsync.main(["apply", "--update", "a"])
     assert marker.exists()
     assert (cli_env / "home/a/one.txt").read_text() == "1-daha-yeni"
+
+
+# ------------------------------------------------------------------ kendi kendini güncelleme
+
+
+def _setup_client_and_repo(cli_env: Path, repo_py: str = "x = 2\n", client_py: str = "x = 1\n"):
+    repo = dotsync.repo_dir()
+    client = dotsync.client_dir()
+    (repo / "dotsync/ui").mkdir(parents=True, exist_ok=True)
+    (repo / "dotsync/dotsync.py").write_text(repo_py)
+    (repo / "dotsync/ui/shell.qml").write_text("// yeni ui\n")
+    (client / "ui").mkdir(parents=True, exist_ok=True)
+    (client / "dotsync.py").write_text(client_py)
+    (client / "ui/shell.qml").write_text("// eski ui\n")
+    return repo, client
+
+
+def test_check_self_update_detects_changed_added_removed_and_ignores_pycache(cli_env):
+    repo, client = _setup_client_and_repo(cli_env, repo_py="x = 1\n", client_py="x = 1\n")
+    (client / "ui/shell.qml").write_text("// yeni ui\n")
+    (repo / "dotsync/__pycache__").mkdir()
+    (repo / "dotsync/__pycache__/dotsync.cpython-314.pyc").write_bytes(b"\x00")
+    (client / "__pycache__").mkdir()
+    (client / "__pycache__/old.pyc").write_bytes(b"\x01")
+
+    info = dotsync.check_self_update(repo, client, {})
+    assert info["available"] is False
+    assert info["files"] == []
+
+    (repo / "dotsync/dotsync.py").write_text("x = 2\n")
+    (repo / "dotsync/ui/extra.qml").write_text("// extra\n")
+    (client / "ui/stale.qml").write_text("// stale\n")
+    info = dotsync.check_self_update(repo, client, {})
+    assert info["available"] is True
+    assert info["changed"] == ["dotsync.py"]
+    assert info["added"] == ["ui/extra.qml"]
+    assert info["removed"] == ["ui/stale.qml"]
+    assert info["files"] == ["dotsync.py", "ui/extra.qml", "ui/stale.qml"]
+
+
+def test_self_update_copies_atomically_sets_exec_removes_stale_and_validates_syntax(cli_env):
+    repo, client = _setup_client_and_repo(cli_env)
+    (repo / "dotsync/ui/extra.qml").write_text("// extra\n")
+    (client / "ui/old_dir").mkdir(parents=True)
+    (client / "ui/old_dir/stale.qml").write_text("// stale\n")
+    (client / "__pycache__").mkdir()
+    (client / "__pycache__/dotsync.cpython-314.pyc").write_bytes(b"stale")
+    dotsync.skip_self_update(repo)
+
+    # Bozuk sözdizimli repo kodu kurulu istemciyi bozmamalı
+    (repo / "dotsync/dotsync.py").write_text("def bozuk(:\n")
+    with pytest.raises(dotsync.ManifestError):
+        dotsync.self_update(repo, client)
+    assert (client / "dotsync.py").read_text() == "x = 1\n"
+
+    # Geçerli kodla güncelleme
+    (repo / "dotsync/dotsync.py").write_text("x = 2\n")
+    updated = dotsync.self_update(repo, client)
+    assert sorted(updated) == ["dotsync.py", "ui/extra.qml", "ui/old_dir/stale.qml", "ui/shell.qml"]
+    assert (client / "dotsync.py").read_text() == "x = 2\n"
+    assert os.access(client / "dotsync.py", os.X_OK)
+    assert (client / "ui/extra.qml").read_text() == "// extra\n"
+    assert not (client / "ui/old_dir/stale.qml").exists()
+    assert not (client / "ui/old_dir").exists()
+    assert not (client / "__pycache__").exists()
+    assert dotsync.SELF_SKIP_KEY not in dotsync.load_map(dotsync.state_dir(), "skipped.json")
+    assert dotsync.check_self_update(repo, client)["available"] is False
+
+
+def test_self_update_cli_check_skip_apply_and_reset(cli_env, capsys):
+    repo, client = _setup_client_and_repo(cli_env)
+
+    assert dotsync.main(["self-update", "--check"]) == 0
+    chk = json.loads(capsys.readouterr().out)
+    assert chk["available"] is True
+    assert "dotsync.py" in chk["files"]
+
+    dotsync.main(["status"])
+    st = json.loads(capsys.readouterr().out)
+    assert st["self_update"]["available"] is True
+
+    # Bu sürümü atla -> boot/status gizler, include-skipped/include-declined yine gösterir
+    assert dotsync.main(["self-update", "--skip"]) == 0
+    capsys.readouterr()
+    dotsync.main(["self-update", "--check"])
+    assert json.loads(capsys.readouterr().out)["available"] is False
+    dotsync.main(["self-update", "--check", "--include-skipped"])
+    assert json.loads(capsys.readouterr().out)["available"] is True
+    dotsync.main(["status", "--include-declined"])
+    assert json.loads(capsys.readouterr().out)["self_update"]["available"] is True
+
+    # reset atlanan kendi güncellemesini de temizler
+    dotsync.main(["reset"])
+    dotsync.main(["self-update", "--check"])
+    assert json.loads(capsys.readouterr().out)["available"] is True
+
+    # Repo değişince atlanmış eski sürümün kilidi açılır
+    dotsync.main(["self-update", "--skip"])
+    capsys.readouterr()
+    (repo / "dotsync/dotsync.py").write_text("x = 3\n")
+    dotsync.main(["self-update", "--check"])
+    assert json.loads(capsys.readouterr().out)["available"] is True
+
+    # CLI üzerinden uygula
+    assert dotsync.main(["self-update"]) == 0
+    out = events(capsys)
+    assert any(e["event"] == "done" and e["id"] == "dotsync" and e["ok"] for e in out)
+    assert (client / "dotsync.py").read_text() == "x = 3\n"
+
+    # Bozuk repo kodu CLI'da ok=False ve çıkış kodu 1 vermeli
+    (repo / "dotsync/dotsync.py").write_text("def bozuk(:\n")
+    assert dotsync.main(["self-update"]) == 1
+    out = events(capsys)
+    assert any(e["event"] == "done" and e["id"] == "dotsync" and not e["ok"] for e in out)
+    assert (client / "dotsync.py").read_text() == "x = 3\n"
+
+
+def test_boot_checks_self_update_first_and_reexecs_when_updated(cli_env, monkeypatch):
+    monkeypatch.delenv("DOTSYNC_NO_UI")
+    repo, client = _setup_client_and_repo(cli_env)
+    # Gelecek şema değişikliği simülasyonu: manifest bozuk olsa bile self-update önce açılmalı
+    (repo / "manifest.json").write_text(json.dumps({"schema": 99, "items": []}))
+
+    launched = []
+    reexeced = []
+
+    def fake_launch(mode, extra_env=None):
+        launched.append((mode, extra_env))
+        # Kullanıcı arayüzde "Güncelle"ye bastı:
+        dotsync.self_update(repo, client)
+        return 0
+
+    monkeypatch.setattr(dotsync, "_launch_ui", fake_launch)
+    monkeypatch.setattr(dotsync, "_reexec_self", lambda cmd, args: reexeced.append((cmd, args)) or 0)
+
+    assert dotsync.main(["boot"]) == 0
+    assert launched == [("self-update", {"DOTSYNC_ORIGIN_MODE": "boot"})]
+    assert reexeced == [("boot", ["--no-sync", "--after-self-update"])]
+
+
+def test_boot_does_not_reexec_when_self_update_dismissed(cli_env, monkeypatch):
+    monkeypatch.delenv("DOTSYNC_NO_UI")
+    _setup_client_and_repo(cli_env)
+    launched = []
+    reexeced = []
+
+    monkeypatch.setattr(dotsync, "_launch_ui", lambda mode, extra_env=None: launched.append((mode, extra_env)) or 0)
+    monkeypatch.setattr(dotsync, "_reexec_self", lambda cmd, args: reexeced.append((cmd, args)) or 0)
+
+    assert dotsync.main(["boot"]) == 0
+    assert launched == [("self-update", {"DOTSYNC_ORIGIN_MODE": "boot"})]
+    assert reexeced == []
+
+
+def test_boot_after_self_update_shows_done_when_nothing_pending_and_normal_ui_when_pending(cli_env, monkeypatch):
+    monkeypatch.delenv("DOTSYNC_NO_UI")
+    _setup_client_and_repo(cli_env)
+    launched = []
+    monkeypatch.setattr(dotsync, "_launch_ui", lambda mode, extra_env=None: launched.append((mode, extra_env)) or 0)
+
+    # Bekleyen öğe varken -> normal boot arayüzü (self-update tekrar sorulmaz)
+    assert dotsync.main(["boot", "--no-sync", "--after-self-update"]) == 0
+    assert launched == [(None, None)]
+
+    # Hiç bekleyen öğe yokken -> "self-updated" sonuç ekranı
+    launched.clear()
+    dotsync.main(["decline", "a", "p", "c"])
+    assert dotsync.main(["boot", "--no-sync", "--after-self-update"]) == 0
+    assert launched == [("self-updated", None)]
+
+
+def test_setup_checks_self_update_first_even_if_skipped_and_reexecs(cli_env, monkeypatch):
+    monkeypatch.delenv("DOTSYNC_NO_UI")
+    repo, client = _setup_client_and_repo(cli_env)
+    dotsync.skip_self_update(repo)  # boot'ta atlanmıştı ama setup'ta yine görünmeli
+
+    launched = []
+    reexeced = []
+
+    def fake_launch(mode, extra_env=None):
+        launched.append((mode, extra_env))
+        dotsync.self_update(repo, client)
+        return 0
+
+    monkeypatch.setattr(dotsync, "_launch_ui", fake_launch)
+    monkeypatch.setattr(dotsync, "_reexec_self", lambda cmd, args: reexeced.append((cmd, args)) or 0)
+
+    assert dotsync.main(["setup"]) == 0
+    assert launched == [("self-update", {"DOTSYNC_ORIGIN_MODE": "setup"})]
+    assert reexeced == [("setup", ["--no-sync", "--after-self-update"])]
+
+    # Re-exec sonrası doğrudan setup ekranı açılır
+    launched.clear()
+    assert dotsync.main(["setup", "--no-sync", "--after-self-update"]) == 0
+    assert launched == [("setup", None)]

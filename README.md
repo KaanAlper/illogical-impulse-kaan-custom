@@ -25,7 +25,11 @@ reported as missing later. The Hyprland snippets (`execs.lua`, `keybinds.lua`) o
 
 ### Updates
 
-dotsync records a fingerprint (sha256) of every file it writes in `~/.local/state/dotsync/installed.json`. When the repo
+On boot and setup, dotsync checks **itself first**: if the repo copy of `dotsync` (`dotsync.py` or `ui/`) changed, it offers to
+update the installed client first and then relaunches the new version to check items and updates. You can skip a client version
+until the repo changes it again.
+
+For items, dotsync records a fingerprint (sha256) of every file it writes in `~/.local/state/dotsync/installed.json`. When the repo
 version of an installed file changes, the item shows up as an update: files still exactly as dotsync wrote them are updated,
 files you edited (or that have no record yet) are listed as locally modified and only overwritten if you tick that.
 An update you leave unticked is not asked again until the repo changes that file once more.
@@ -35,6 +39,7 @@ An update you leave unticked is not asked again until the repo changes that file
 ```bash
 dotsync setup              # Open the full installer UI (including declined items)
 dotsync status --sync      # Sync from GitHub and print JSON status
+dotsync self-update --sync # Update the dotsync client itself from GitHub
 dotsync apply <id...>      # Install specific items from CLI
 dotsync apply --update <id...> [--overwrite-modified <id...>]   # Update installed items
 dotsync apply --skip-updates <id...>                            # Skip the current updates of these items

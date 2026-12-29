@@ -10,10 +10,11 @@ Güvenlik modeli
     yazar; yerelde değiştirilmiş ya da kaydı olmayan dosyaya kullanıcı seçmedikçe dokunmaz.
   * `status` ve `boot` yalnızca dotsync'in kendi durum dizinine yazar (repo ile aynı olan
     dosyaların parmak izini kaydeder).
-  * Bu istemci repo'dan otomatik güncellenmez (bootstrap ile bir kez kurulur).
+  * Açılışta kendi güncellemesini de ilk sırada denetler; kullanıcı onaylamadan kendini güncellemez.
 
 Komutlar: status [--sync] [--include-declined] | apply ID... [--decline ID...] [--update ID...]
-          [--overwrite-modified ID...] [--skip-updates ID...] | decline ID... | reset | sync | boot | setup
+          [--overwrite-modified ID...] [--skip-updates ID...] | self-update [--sync] [--check] [--skip]
+          | decline ID... | reset | sync | boot | setup
 """
 from __future__ import annotations
 
@@ -31,6 +32,7 @@ from typing import Callable, Iterable
 
 DEFAULT_REPO = "KaanAlper/illogical-impulse-kaan-custom"
 KINDS = {"files", "pkgs", "check"}
+SELF_SKIP_KEY = "__self__"
 SYNC_TIMEOUT_S = 20
 CLONE_TIMEOUT_S = 90
 
@@ -56,6 +58,10 @@ def state_dir() -> Path:
 
 def repo_dir() -> Path:
     return data_dir() / "repo"
+
+
+def client_dir() -> Path:
+    return data_dir() / "client"
 
 
 def repo_name() -> str:
@@ -270,6 +276,151 @@ def adopt_identical(manifest: dict, repo: Path) -> None:
         installed.update(scan_files(item, repo, chosen_by_item.get(item["id"]), {}, {})["identical"])
     if installed != before:
         save_map(state, "installed.json", installed)
+
+
+# ----------------------------------------------------------------------------- self-update
+
+
+def _client_files(root: Path) -> dict[str, Path]:
+    """İstemci dizinindeki düzenli dosyalar (`__pycache__`, `.pyc` ve geçici dosyalar hariç)."""
+    if not root.is_dir():
+        return {}
+    files: dict[str, Path] = {}
+    for dirpath, dirs, names in os.walk(root):
+        dirs[:] = sorted(d for d in dirs if d != "__pycache__")
+        for name in sorted(names):
+            if name.endswith((".pyc", ".pyo", ".dotsync-tmp")):
+                continue
+            path = Path(dirpath) / name
+            if path.is_symlink() or not path.is_file():
+                continue
+            files[path.relative_to(root).as_posix()] = path
+    return files
+
+
+def _bundle_sha(files: dict[str, Path]) -> str:
+    h = hashlib.sha256()
+    for rel in sorted(files):
+        h.update(rel.encode("utf-8"))
+        h.update(b"\0")
+        h.update(_sha(files[rel]).encode("ascii"))
+        h.update(b"\n")
+    return h.hexdigest()
+
+
+def check_self_update(
+    repo: Path,
+    client: Path | None = None,
+    skipped: dict[str, str] | None = None,
+    include_skipped: bool = False,
+) -> dict:
+    """Repo'daki dotsync istemcisiyle kurulu istemciyi karşılaştırır (yalnızca veri okur)."""
+    client = client if client is not None else client_dir()
+    skipped = skipped if skipped is not None else load_map(state_dir(), "skipped.json")
+    src_root = repo / "dotsync"
+    empty = {
+        "available": False,
+        "files": [],
+        "changed": [],
+        "added": [],
+        "removed": [],
+        "sha": "",
+        "skipped": False,
+    }
+    if not (src_root / "dotsync.py").is_file() or not (client / "dotsync.py").is_file():
+        return empty
+    src_files = _client_files(src_root)
+    dst_files = _client_files(client)
+    changed = [r for r in sorted(src_files) if r in dst_files and _sha(src_files[r]) != _sha(dst_files[r])]
+    added = [r for r in sorted(src_files) if r not in dst_files]
+    removed = [r for r in sorted(dst_files) if r not in src_files]
+    files = sorted(changed + added + removed)
+    sha = _bundle_sha(src_files)
+    is_skipped = bool(files) and skipped.get(SELF_SKIP_KEY) == sha
+    return {
+        "available": bool(files) and (include_skipped or not is_skipped),
+        "files": files,
+        "changed": changed,
+        "added": added,
+        "removed": removed,
+        "sha": sha,
+        "skipped": is_skipped,
+    }
+
+
+def _prune_empty_parents(path: Path, stop_at: Path) -> None:
+    cur = path.parent
+    while cur != stop_at and cur.is_dir():
+        try:
+            cur.rmdir()
+        except OSError:
+            break
+        cur = cur.parent
+
+
+def self_update(repo: Path, client: Path | None = None, state: Path | None = None) -> list[str]:
+    """Kurulu dotsync istemcisini repo'daki sürümle atomik biçimde günceller."""
+    client = client if client is not None else client_dir()
+    state = state if state is not None else state_dir()
+    src_root = repo / "dotsync"
+    src_py = src_root / "dotsync.py"
+    if not src_py.is_file() or src_py.is_symlink():
+        raise ManifestError("repo'da dotsync/dotsync.py bulunamadı")
+    try:
+        compile(src_py.read_text(encoding="utf-8"), str(src_py), "exec")
+    except (OSError, SyntaxError, ValueError) as exc:
+        raise ManifestError(f"repo'daki dotsync.py geçersiz: {exc}") from exc
+
+    src_files = _client_files(src_root)
+    for rel in src_files:
+        _safe_rel(rel, "dotsync")
+    dst_files = _client_files(client)
+
+    updated: list[str] = []
+    for rel, src in sorted(src_files.items()):
+        dest = client / rel
+        needs_exec = rel == "dotsync.py" or rel.endswith(".sh")
+        if dest.is_file() and not dest.is_symlink() and _sha(src) == _sha(dest):
+            if needs_exec and not os.access(dest, os.X_OK):
+                dest.chmod(0o755)
+            continue
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.parent / f".{dest.name}.dotsync-tmp"
+        try:
+            shutil.copy2(src, tmp)
+            if needs_exec:
+                tmp.chmod(0o755)
+            os.replace(tmp, dest)
+        except OSError:
+            tmp.unlink(missing_ok=True)
+            raise
+        updated.append(rel)
+
+    for rel, dest in sorted(dst_files.items()):
+        if rel not in src_files:
+            dest.unlink(missing_ok=True)
+            _prune_empty_parents(dest, client)
+            updated.append(rel)
+
+    for pycache in list(client.rglob("__pycache__")):
+        shutil.rmtree(pycache, ignore_errors=True)
+
+    skipped = load_map(state, "skipped.json")
+    if SELF_SKIP_KEY in skipped:
+        save_map(state, "skipped.json", {k: v for k, v in skipped.items() if k != SELF_SKIP_KEY})
+    return updated
+
+
+def skip_self_update(repo: Path, state: Path | None = None) -> str:
+    """Repo'daki mevcut dotsync sürümünü atlanmış olarak işaretler (yeniden değişene kadar sorulmaz)."""
+    state = state if state is not None else state_dir()
+    src_root = repo / "dotsync"
+    if not (src_root / "dotsync.py").is_file():
+        return ""
+    sha = _bundle_sha(_client_files(src_root))
+    skipped = {**load_map(state, "skipped.json"), SELF_SKIP_KEY: sha}
+    save_map(state, "skipped.json", skipped)
+    return sha
 
 
 def _missing(
@@ -535,7 +686,13 @@ def cmd_status(args: argparse.Namespace) -> int:
     adopt_identical(manifest, repo)
     declined = set() if args.include_declined else load_declined(state_dir())
     status = compute_status(manifest, repo, declined)
-    print(json.dumps({"items": status, "pending": [s["id"] for s in pending(status)]}, ensure_ascii=False))
+    self_upd = check_self_update(repo, include_skipped=args.include_declined)
+    print(
+        json.dumps(
+            {"items": status, "pending": [s["id"] for s in pending(status)], "self_update": self_upd},
+            ensure_ascii=False,
+        )
+    )
     return 0
 
 
@@ -759,7 +916,11 @@ def cmd_decline(args: argparse.Namespace) -> int:
 
 
 def cmd_reset(_args: argparse.Namespace) -> int:
-    save_declined(state_dir(), set())
+    state = state_dir()
+    save_declined(state, set())
+    skipped = load_map(state, "skipped.json")
+    if SELF_SKIP_KEY in skipped:
+        save_map(state, "skipped.json", {k: v for k, v in skipped.items() if k != SELF_SKIP_KEY})
     return 0
 
 
@@ -767,34 +928,108 @@ def cmd_sync(_args: argparse.Namespace) -> int:
     return 0 if sync(repo_dir(), repo_name()) else 1
 
 
-def _launch_ui(mode: str | None) -> int:
+def cmd_self_update(args: argparse.Namespace) -> int:
+    repo = repo_dir()
+    if args.sync and not os.environ.get("DOTSYNC_NO_SYNC"):
+        sync(repo, repo_name())
+    if args.check:
+        info = check_self_update(repo, include_skipped=args.include_skipped)
+        print(json.dumps(info, ensure_ascii=False))
+        return 0
+    if args.skip:
+        sha = skip_self_update(repo)
+        _emit(event="skipped", ok=bool(sha), sha=sha)
+        return 0
+    _emit(event="start", id="dotsync")
+    try:
+        updated = self_update(repo)
+    except (ManifestError, OSError) as exc:
+        _emit(event="done", id="dotsync", ok=False, detail=str(exc))
+        _emit(event="finished", ok=False)
+        return 1
+    detail = f"{len(updated)} dosya güncellendi" if updated else "zaten güncel"
+    _emit(event="done", id="dotsync", ok=True, detail=detail)
+    _emit(event="finished", ok=True)
+    return 0
+
+
+def _launch_ui(mode: str | None, extra_env: dict[str, str] | None = None) -> int:
     ui = Path(__file__).resolve().parent / "ui"
-    env = {**os.environ, "DOTSYNC_BIN": str(Path(__file__).resolve())}
+    env = {
+        k: v for k, v in os.environ.items()
+        if k not in ("DOTSYNC_MODE", "DOTSYNC_ORIGIN_MODE")
+    }
+    env["DOTSYNC_BIN"] = str(Path(__file__).resolve())
     if mode:
         env["DOTSYNC_MODE"] = mode
+    if extra_env:
+        env.update(extra_env)
     return subprocess.run(["qs", "-p", str(ui)], env=env, check=False).returncode
 
 
-def cmd_boot(_args: argparse.Namespace) -> int:
-    """Açılış denetimi: sessiz; yalnızca bekleyen (ve reddedilmemiş) eksik varsa arayüz açar."""
+def _reexec_self(cmd: str, extra_args: list[str]) -> int:
+    """Güncellenen istemciyi yerine geçerek (execv) yeniden başlatır."""
+    new_bin = client_dir() / "dotsync.py"
+    os.execv(sys.executable, [sys.executable, str(new_bin), cmd, *extra_args])
+    return 0
+
+
+def _maybe_self_update(repo: Path, origin: str, include_skipped: bool) -> int | None:
+    """Önce dotsync istemcisinin kendi güncellemesini denetler.
+
+    Güncelleme penceresi açıldıysa dönüş kodunu (veya re-exec sonucunu) verir;
+    güncelleme yoksa None döner ve normal eklenti denetimi sürer.
+    """
+    info = check_self_update(repo, include_skipped=include_skipped)
+    if not info["available"]:
+        return None
+    if os.environ.get("DOTSYNC_NO_UI"):
+        return 0
+    _launch_ui("self-update", {"DOTSYNC_ORIGIN_MODE": origin})
+    if not check_self_update(repo, skipped={})["available"]:
+        return _reexec_self(origin, ["--no-sync", "--after-self-update"])
+    return 0
+
+
+def cmd_boot(args: argparse.Namespace) -> int:
+    """Açılış denetimi: önce dotsync'in kendisini, sonra eklentileri denetler; eksik yoksa sessizdir."""
+    repo = repo_dir()
+    if not getattr(args, "no_sync", False) and not os.environ.get("DOTSYNC_NO_SYNC"):
+        sync(repo, repo_name())
+    after_self = getattr(args, "after_self_update", False)
+    if not after_self:
+        rc = _maybe_self_update(repo, "boot", include_skipped=False)
+        if rc is not None:
+            return rc
     try:
-        manifest, repo = _load(True)
+        manifest, repo = _load(False)
     except ManifestError as exc:
         print(f"dotsync: {exc}", file=sys.stderr)
         return 0
     adopt_identical(manifest, repo)
     status = compute_status(manifest, repo, load_declined(state_dir()))
-    if not pending(status) or os.environ.get("DOTSYNC_NO_UI"):
+    if not pending(status):
+        if after_self and not os.environ.get("DOTSYNC_NO_UI"):
+            return _launch_ui("self-updated", None)
         return 0
-    return _launch_ui(None)
-
-
-def cmd_setup(_args: argparse.Namespace) -> int:
-    """Kurulum ekranı: her zaman açılır, reddedilenleri de gösterir, eksik yoksa 'hepsi kurulu' der."""
-    _load(True)  # önbelleği tazele; ManifestError main'de yakalanır
     if os.environ.get("DOTSYNC_NO_UI"):
         return 0
-    return _launch_ui("setup")
+    return _launch_ui(None, None)
+
+
+def cmd_setup(args: argparse.Namespace) -> int:
+    """Kurulum ekranı: önce dotsync güncellemesini, sonra tüm öğeleri gösterir."""
+    repo = repo_dir()
+    if not getattr(args, "no_sync", False) and not os.environ.get("DOTSYNC_NO_SYNC"):
+        sync(repo, repo_name())
+    if not getattr(args, "after_self_update", False):
+        rc = _maybe_self_update(repo, "setup", include_skipped=True)
+        if rc is not None:
+            return rc
+    _load(False)  # ManifestError main'de yakalanır
+    if os.environ.get("DOTSYNC_NO_UI"):
+        return 0
+    return _launch_ui("setup", None)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -821,10 +1056,25 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("ids", nargs="+")
     p.set_defaults(fn=cmd_decline)
 
+    p = sub.add_parser("self-update")
+    p.add_argument("--sync", action="store_true", help="önce GitHub deposunu tazele")
+    p.add_argument("--check", action="store_true", help="güncelleme durumunu JSON olarak yaz")
+    p.add_argument("--include-skipped", action="store_true", help="atlanan sürümü de güncel değil say")
+    p.add_argument("--skip", action="store_true", help="repo'daki bu sürümü atla (değişene kadar sorulmaz)")
+    p.set_defaults(fn=cmd_self_update)
+
     sub.add_parser("reset").set_defaults(fn=cmd_reset)
     sub.add_parser("sync").set_defaults(fn=cmd_sync)
-    sub.add_parser("boot").set_defaults(fn=cmd_boot)
-    sub.add_parser("setup").set_defaults(fn=cmd_setup)
+
+    p = sub.add_parser("boot")
+    p.add_argument("--no-sync", action="store_true", help="GitHub senkronunu atla")
+    p.add_argument("--after-self-update", action="store_true", help=argparse.SUPPRESS)
+    p.set_defaults(fn=cmd_boot)
+
+    p = sub.add_parser("setup")
+    p.add_argument("--no-sync", action="store_true", help="GitHub senkronunu atla")
+    p.add_argument("--after-self-update", action="store_true", help=argparse.SUPPRESS)
+    p.set_defaults(fn=cmd_setup)
 
     args = parser.parse_args(argv)
     try:

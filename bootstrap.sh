@@ -2,7 +2,7 @@
 # Bu repo'dan dotsync istemcisini kurar (bir kez). Yeni bilgisayarda:
 #   git clone https://github.com/KaanAlper/illogical-impulse-kaan-custom.git ~/kaan-dots && ~/kaan-dots/bootstrap.sh
 # Ardından eksikleri görmek için: dotsync boot
-# İstemci repo'dan OTOMATİK güncellenmez (güvenlik): güncellemek için bu betiği tekrar çalıştır.
+# İstemci açılışta yeni sürüm varsa kullanıcı onayıyla kendini güncelleyebilir (veya bu betik tekrar çalıştırılabilir).
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 # Arayüz için ilerleme satırları (DOTSYNC_PROGRESS=1): "STEP <başla|bitti> <id>"
